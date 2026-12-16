@@ -549,7 +549,7 @@ import {
   signOut, onAuthStateChanged
 } from 'https://www.gstatic.com/firebasejs/12.12.0/firebase-auth.js';
 import {
-  initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
+  initializeFirestore, persistentLocalCache, persistentSingleTabManager,
   collection, doc, query, orderBy,
   setDoc, addDoc, updateDoc, deleteDoc, getDocs,
   onSnapshot, writeBatch, terminate, clearIndexedDbPersistence
@@ -569,7 +569,7 @@ const auth = getAuth(app);
 let db;
 try {
   db = initializeFirestore(app, {
-    localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+    localCache: persistentLocalCache({ tabManager: persistentSingleTabManager() })
   });
 } catch(e) {
   const { getFirestore } = await import('https://www.gstatic.com/firebasejs/12.12.0/firebase-firestore.js');
@@ -2952,6 +2952,32 @@ var isLoggedIn = false;
 var currentUid = null;
 var _unsubs = [];
 
+// 아직 클라우드에 안 올라간 변경 (로그아웃 상태이거나 저장 실패) — 로그인하면 올려요
+const PENDING_KEY = 'bread-log-pending';
+function getPending() {
+  try {
+    const p = JSON.parse(localStorage.getItem(PENDING_KEY) || '{}');
+    return { sets: p.sets || {}, dels: p.dels || {} };
+  } catch (e) { return { sets: {}, dels: {} }; }
+}
+function setPending(p) { try { localStorage.setItem(PENDING_KEY, JSON.stringify(p)); } catch (e) {} }
+function markPending(type, col, id) {
+  const p = getPending();
+  const other = type === 'sets' ? 'dels' : 'sets';
+  p[type][col] = [...new Set([...(p[type][col] || []), id])];
+  p[other][col] = (p[other][col] || []).filter(x => x !== id);
+  setPending(p);
+}
+function clearPending(type, col, id) {
+  const p = getPending();
+  p[type][col] = (p[type][col] || []).filter(x => x !== id);
+  setPending(p);
+}
+function hasPending() {
+  const p = getPending();
+  return [...Object.values(p.sets), ...Object.values(p.dels)].some(a => a.length);
+}
+
 function syncDot(color) {
   const d = document.getElementById('sync-dot');
   if (d) d.style.background = color;
@@ -2970,13 +2996,21 @@ function doSignIn() {
 }
 
 function doSignOut() {
+  const msg = hasPending()
+    ? '아직 클라우드에 안 올라간 기록이 있어요. 로그아웃하면 이 폰에서 사라져요. 그래도 로그아웃할까요?'
+    : '로그아웃할까요? 이 폰에 있는 베이킹 기록은 지워지고, 다시 로그인하면 클라우드에서 불러와요.';
+  if (!confirm(msg)) return;
   const fb = window.__fb;
   stopFirestoreSync();
   fb.signOut(fb.auth)
     .then(() => fb.terminate(fb.db))
     .then(() => fb.clearIndexedDbPersistence(fb.db))
     .catch(e => console.warn(e))
-    .finally(() => { localStorage.clear(); location.reload(); });
+    .finally(() => {
+      // 이 앱 기록만 지워요 (같은 주소의 다른 앱 기록은 건드리지 않게)
+      ['bread-log-v1', PENDING_KEY].forEach(k => localStorage.removeItem(k));
+      location.reload();
+    });
 }
 
 function updateAuthUI(user) {
@@ -3000,20 +3034,28 @@ const FS_COLLECTIONS = ['recipes','logs','notes','lib'];
 const FS_SETTINGS_DOC = 'settings'; // categories, tagPool, quickIngBtns
 
 function startFirestoreSync(uid) {
+  stopFirestoreSync();   // 이전 구독이 남아 있으면 정리 (계정이 바뀌어도 두 번 받지 않게)
   syncDot('#FFC107');
   const fb = window.__fb;
 
   // settings (단일 문서)
   const settingsRef = fb.doc(fb.db, 'users/' + uid + '/meta/settings');
+  _settingsReady = false;
   const u0 = fb.onSnapshot(settingsRef, snap => {
+    const first = !_settingsReady;
+    _settingsReady = true;
+    // 클라우드에 설정이 아직 없으면 이 폰 설정을 올려요
+    if (first && !snap.exists()) { fsSaveSettings(); return; }
     if (snap.exists()) {
       const d = snap.data();
       if (d.categories) state.categories = d.categories;
       if (d.tagPool) state.tagPool = d.tagPool;
       if (d.quickIngBtns) state.quickIngBtns = d.quickIngBtns;
+      _lastSettingsJSON = settingsJSON();
       saveLocal();   // 클라우드에서 받은 걸 다시 클라우드에 쓰면 끝없이 반복돼요
+      render();
     }
-  });
+  }, () => syncDot('#f44336'));
   _unsubs.push(u0);
 
   // 컬렉션별 실시간 구독
@@ -3022,8 +3064,26 @@ function startFirestoreSync(uid) {
       fb.collection(fb.db, 'users/' + uid + '/' + col),
       fb.orderBy('createdAt', 'desc')
     );
+    let firstSnap = true;
     const u = fb.onSnapshot(q, snap => {
-      state[col] = snap.docs.map(d => ({ ...d.data(), id: d.id }));
+      let items = snap.docs.map(d => ({ ...d.data(), id: d.id }));
+      const p = getPending();
+      const pendDel = p.dels[col] || [];
+      const pendSet = p.sets[col] || [];
+      // 아직 클라우드에 안 올라간 기록은 덮어쓰지 않고 남겨둬요
+      if (pendDel.length) items = items.filter(it => !pendDel.includes(it.id));
+      if (pendSet.length) {
+        const have = new Set(items.map(it => it.id));
+        const localOnly = (state[col] || []).filter(it => pendSet.includes(it.id) && !have.has(it.id));
+        items = [...localOnly, ...items];
+      }
+      if (firstSnap) {
+        firstSnap = false;
+        // 로그인하자마자 밀린 저장·삭제를 올려요
+        pendSet.forEach(id => { const it = (state[col] || []).find(x => x.id === id); if (it) fsSet(col, it); else clearPending('sets', col, id); });
+        pendDel.forEach(id => fsDel(col, id));
+      }
+      state[col] = items;
       saveLocal();
       render();
       syncDot('#4CAF50');
@@ -3046,39 +3106,63 @@ function warnCloudSaveFailed() {
 }
 
 async function fsSet(col, item) {
+  if (!item || !item.id) return;
+  markPending('sets', col, item.id);   // 클라우드가 받았다고 확인될 때까지 표시
   if (!isLoggedIn) { warnCloudSaveFailed(); return; }
   const fb = window.__fb;
   const ref = fb.doc(fb.db, 'users/' + currentUid + '/' + col + '/' + item.id);
   const toSave = { ...item };
   delete toSave.id;
   if (!toSave.createdAt) toSave.createdAt = Date.now();
-  try { await fb.setDoc(ref, toSave); }
+  try { await fb.setDoc(ref, toSave); clearPending('sets', col, item.id); }
   catch(e) { console.error('fsSet', e); syncDot('#f44336'); warnCloudSaveFailed(); }
 }
 
 async function fsDel(col, id) {
+  if (!id) return;
+  markPending('dels', col, id);
   if (!isLoggedIn) { warnCloudSaveFailed(); return; }
   const fb = window.__fb;
-  try { await fb.deleteDoc(fb.doc(fb.db, 'users/' + currentUid + '/' + col + '/' + id)); }
+  try { await fb.deleteDoc(fb.doc(fb.db, 'users/' + currentUid + '/' + col + '/' + id)); clearPending('dels', col, id); }
   catch(e) { console.error('fsDel', e); warnCloudSaveFailed(); }
 }
 
+// 설정이 실제로 바뀌었을 때만 클라우드에 써요 (기록 하나 저장할 때마다 설정까지 다시 쓰지 않게)
+var _lastSettingsJSON = null;
+var _settingsReady = false;   // 클라우드 설정을 한 번 받기 전에는 쓰지 않아요 (새 폰의 기본값으로 덮어쓰지 않게)
+function settingsJSON() {
+  return JSON.stringify([state.categories || null, state.tagPool || null, state.quickIngBtns || null]);
+}
 async function fsSaveSettings() {
-  if (!isLoggedIn) return;
+  if (!isLoggedIn || !_settingsReady) return;
+  const json = settingsJSON();
+  if (json === _lastSettingsJSON) return;
   const fb = window.__fb;
   const ref = fb.doc(fb.db, 'users/' + currentUid + '/meta/settings');
   try {
+    _lastSettingsJSON = json;
     await fb.setDoc(ref, {
       categories: state.categories || null,
       tagPool: state.tagPool || null,
       quickIngBtns: state.quickIngBtns || null,
       updatedAt: Date.now()
     });
-  } catch(e) { console.error('fsSaveSettings', e); }
+  } catch(e) { _lastSettingsJSON = null; console.error('fsSaveSettings', e); }
 }
 
 
 // ===== INIT =====
+// 예전 방식(여러 탭 동기화)이 남긴 꼬리표 정리. 지금 방식은 이걸 쓰지 않아요.
+(function cleanOldSyncTags() {
+  try {
+    const keys = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('firestore_') && k.includes('baking-log-242ba')) keys.push(k);
+    }
+    keys.forEach(k => localStorage.removeItem(k));
+  } catch (e) {}
+})();
 load();
 migrateRecipes();
 render();
