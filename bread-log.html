@@ -1009,8 +1009,13 @@ function load() {
     if (s) state = { ...state, ...JSON.parse(s) };
   } catch(e) {}
 }
+// 이 폰에만 저장 (클라우드에서 받아온 내용을 저장할 때 씀)
+function saveLocal() {
+  try { localStorage.setItem('bread-log-v1', JSON.stringify(state)); }
+  catch (e) { console.warn('저장 실패', e); }
+}
 function save() {
-  localStorage.setItem('bread-log-v1', JSON.stringify(state));
+  saveLocal();
   if (typeof fsSaveSettings === 'function') fsSaveSettings(); // 추가
 }
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2,6); }
@@ -3006,7 +3011,7 @@ function startFirestoreSync(uid) {
       if (d.categories) state.categories = d.categories;
       if (d.tagPool) state.tagPool = d.tagPool;
       if (d.quickIngBtns) state.quickIngBtns = d.quickIngBtns;
-      save();
+      saveLocal();   // 클라우드에서 받은 걸 다시 클라우드에 쓰면 끝없이 반복돼요
     }
   });
   _unsubs.push(u0);
@@ -3019,7 +3024,7 @@ function startFirestoreSync(uid) {
     );
     const u = fb.onSnapshot(q, snap => {
       state[col] = snap.docs.map(d => ({ ...d.data(), id: d.id }));
-      save();
+      saveLocal();
       render();
       syncDot('#4CAF50');
     }, () => syncDot('#f44336'));
